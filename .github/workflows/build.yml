@@ -19,6 +19,9 @@ on:
         default: main
   repository_dispatch:
     types: [site-updated]
+  push: # تعديل build-ref.txt أو هذا الملف هنا يشغّل بناء فورًا
+    branches: [main]
+    paths: ["build-ref.txt", ".github/workflows/build.yml"]
 concurrency:
   group: apps-build
   cancel-in-progress: false # تشغيل واحد في المرة؛ الأحدث ينتظر ثم يبني آخر commit
@@ -39,6 +42,10 @@ jobs:
       build: ${{ steps.c.outputs.build }}
       tag: ${{ steps.c.outputs.tag }}
     steps:
+      - uses: actions/checkout@v4 # build-ref.txt: الفرع اللي يتبني تلقائيًا (main بعد دمج كود التطبيقات)
+        with:
+          sparse-checkout: build-ref.txt
+          sparse-checkout-cone-mode: false
       - id: c
         env:
           T: ${{ secrets.SITE_REPO_TOKEN }}
@@ -46,6 +53,7 @@ jobs:
           REF: ${{ inputs.ref || github.event.client_payload.ref || 'main' }}
           EVENT: ${{ github.event_name }}
         run: |
+          REF="$IN_REF"; [ -n "$REF" ] || REF=$(tr -d " \r\n" < build-ref.txt 2>/dev/null); [ -n "$REF" ] || REF=main
           [ -n "$T" ] || { echo "::error::secret SITE_REPO_TOKEN is not set"; exit 1; }
           case "$T" in github_pat_*|ghp_*) ;; *) echo "::error::SITE_REPO_TOKEN does not look like a GitHub token (it should start with github_pat_). Put the itqan-site-read token there."; exit 1;; esac
           SHA=$(gh api "repos/$SITE_REPO/commits/$REF" --jq .sha 2>/dev/null || true)
