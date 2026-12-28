@@ -47,7 +47,8 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           [ -n "$T" ] || { echo "::error::secret SITE_REPO_TOKEN is not set"; exit 1; }
-          SHA=$(git ls-remote "https://x-access-token:$T@github.com/$SITE_REPO.git" "refs/heads/$REF" | cut -f1)
+          case "$T" in github_pat_*|ghp_*) ;; *) echo "::error::SITE_REPO_TOKEN does not look like a GitHub token (it should start with github_pat_). Put the itqan-site-read token there."; exit 1;; esac
+          SHA=$(gh api "repos/$SITE_REPO/commits/$REF" --jq .sha 2>/dev/null || true)
           [ -n "$SHA" ] || { echo "::error::cannot read branch $REF of $SITE_REPO (SITE_REPO_TOKEN needs Contents: Read on it)"; exit 1; }
           TAG=apps-latest; [ "$REF" = main ] || TAG="test-${REF//\//-}"
           LAST=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/ci-results/apps-auto | cut -f1)
