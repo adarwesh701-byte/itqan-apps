@@ -1,0 +1,332 @@
+name: Build the apps from the site (Android, Windows, Mac)
+# أوردر المالك 39 (28/12، دائم): كل التطبيقات تُبنى من كود الموقع نفسه بعد كل نشرة على main.
+# يشتغل هنا في المستودع العام itqan-apps لأن دقائق GitHub Actions فيه مجانية بلا حد (في Quran-Academy الخاص الحصة خلصت).
+# النسخة المرجعية من الملف في Quran-Academy: apps/ci/itqan-apps-build.yml، ونسختها هنا .github/workflows/build.yml.
+# - كل 30 دقيقة يقرأ آخر commit على main في Quran-Academy (بسر SITE_REPO_TOKEN: قراءة فقط)، ويبني لو جديد.
+# - أندرويد (موبايل وتابلت، ملف واحد) موقّع من أسرار ANDROID_*. بلاها: يُبنى ويُجرَّب ولا يُنشر.
+# - ويندوز وماك: بلا شهادة مدفوعة (ماك ad-hoc).
+# - النشر: إصدار apps-latest هنا (من main فقط)؛ من فرع آخر بالزر: إصدار تجربة test-<الفرع> لا يلمس الروابط.
+# - السجلات تُكتب في فرع ci-results/apps-auto هنا (عام، تُقرأ بلا تسجيل دخول). لا تحتوي مفاتيح.
+# - لا pull_request: طلبات الدمج من نسخ الآخرين لا تشغّل شيئًا ولا ترى الأسرار.
+# - إيقاف البناء التلقائي بلا تعديل كود: متغيّر المستودع APPS_AUTO = off.
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Quran-Academy branch to build"
+        default: main
+  repository_dispatch:
+    types: [site-updated]
+concurrency:
+  group: apps-build
+  cancel-in-progress: false # تشغيل واحد في المرة؛ الأحدث ينتظر ثم يبني آخر commit
+permissions:
+  contents: read
+env:
+  SITE_REPO: adarwesh701-byte/Quran-Academy
+defaults:
+  run:
+    shell: bash
+jobs:
+  check:
+    if: ${{ vars.APPS_AUTO != 'off' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.c.outputs.sha }}
+      build: ${{ steps.c.outputs.build }}
+      tag: ${{ steps.c.outputs.tag }}
+    steps:
+      - id: c
+        env:
+          T: ${{ secrets.SITE_REPO_TOKEN }}
+          GH_TOKEN: ${{ secrets.SITE_REPO_TOKEN }}
+          REF: ${{ inputs.ref || github.event.client_payload.ref || 'main' }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          [ -n "$T" ] || { echo "::error::secret SITE_REPO_TOKEN is not set"; exit 1; }
+          SHA=$(git ls-remote "https://x-access-token:$T@github.com/$SITE_REPO.git" "refs/heads/$REF" | cut -f1)
+          [ -n "$SHA" ] || { echo "::error::cannot read branch $REF of $SITE_REPO (SITE_REPO_TOKEN needs Contents: Read on it)"; exit 1; }
+          TAG=apps-latest; [ "$REF" = main ] || TAG="test-${REF//\//-}"
+          LAST=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/ci-results/apps-auto | cut -f1)
+          DONE=""; if [ -n "$LAST" ]; then
+            git init -q r && cd r && git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY.git" ci-results/apps-auto && DONE=$(git show FETCH_HEAD:result.txt | grep -o 'commit=[0-9a-f]*' | cut -d= -f2); cd ..
+          fi
+          # كود التطبيقات الجديد لازم يكون وصل للفرع (قبل دمجه في main لا بناء تلقائي)
+          HAS=$(gh api "repos/$SITE_REPO/contents/apps/desktop/make-preload.mjs?ref=$SHA" --silent 2>/dev/null && echo yes || echo no)
+          BUILD=no
+          if [ "$HAS" != yes ]; then echo "apps code not on $REF yet: nothing to build"
+          elif [ "$EVENT" = schedule ] && [ "$SHA" = "$DONE" ]; then echo "already built $SHA"
+          else BUILD=yes; fi
+          echo "ref=$REF sha=$SHA last=$DONE build=$BUILD tag=$TAG" | tee -a "$GITHUB_STEP_SUMMARY"
+          { echo "sha=$SHA"; echo "build=$BUILD"; echo "tag=$TAG"; } >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: check
+    if: ${{ needs.check.outputs.build == 'yes' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.rel.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SITE_REPO }}
+          ref: ${{ needs.check.outputs.sha }}
+          token: ${{ secrets.SITE_REPO_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node --test --test-concurrency=1 apps/desktop/test/*.test.js apps/android-native/test/*.test.js
+      - id: rel
+        name: Prepare the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          SHA: ${{ needs.check.outputs.sha }}
+        run: |
+          NOTES="Built automatically from https://www.quran-itqan.com (run ${{ github.run_number }}, commit ${SHA::8}). Android: phone and tablet. Windows and Mac are not signed with a paid certificate."
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes "$NOTES" >/dev/null
+          else gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "Itqan Academy apps" --notes "$NOTES" $([ "$TAG" = apps-latest ] || echo --prerelease) >/dev/null; fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  android:
+    needs: [check, release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    permissions:
+      contents: write
+    outputs:
+      signed: ${{ steps.build.outputs.signed }}
+      emulator: ${{ steps.emulator.outcome }}
+      uploaded: ${{ steps.up.outputs.uploaded }}
+      log: ${{ steps.pack.outputs.log }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SITE_REPO }}
+          ref: ${{ needs.check.outputs.sha }}
+          token: ${{ secrets.SITE_REPO_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Prepare the Capacitor project (site code + offline content)
+        working-directory: apps/android-native
+        env:
+          ITQAN_BUILD: ${{ github.run_number }}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/log"
+          { npm install && npm run bundle && npm run project; } > "$GITHUB_WORKSPACE/log/android-prepare.txt" 2>&1 || { tail -80 "$GITHUB_WORKSPACE/log/android-prepare.txt"; exit 1; }
+          cp sizes.md "$GITHUB_WORKSPACE/log/sizes.md"; grep -i "published curricula" "$GITHUB_WORKSPACE/log/android-prepare.txt" || true
+      - id: build
+        name: Build (signed when the secrets exist)
+        working-directory: apps/android-native/android
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          if [ -n "$KS_B64" ] && [ -n "$KS_PASS" ] && [ -n "$KEY_ALIAS" ]; then
+            # المفتاح في مجلد مؤقت خارج المشروع، ويُمسح في آخر الخطوة مهما حصل
+            trap 'rm -f "$RUNNER_TEMP/itqan.jks" keystore.properties' EXIT
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/itqan.jks"
+            printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' "$RUNNER_TEMP/itqan.jks" "$KS_PASS" "$KEY_ALIAS" "${KEY_PASS:-$KS_PASS}" > keystore.properties
+            ./gradlew assembleRelease assembleDebug --no-daemon -q > "$GITHUB_WORKSPACE/log/android-gradle.txt" 2>&1 || { tail -80 "$GITHUB_WORKSPACE/log/android-gradle.txt"; exit 1; }
+            cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/out/itqan-academy.apk"
+            APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+            "$APKSIGNER" verify --print-certs "$GITHUB_WORKSPACE/out/itqan-academy.apk" > certs.txt
+            FP=$(grep -m1 'SHA-256 digest' certs.txt | sed 's/.*: //' | tr 'a-f' 'A-F' | sed 's/../&:/g; s/:$//')
+            echo "Android: signed release APK. Certificate SHA-256: \`$FP\`" | tee -a "$GITHUB_STEP_SUMMARY" "$GITHUB_WORKSPACE/log/android-signing.txt"
+            case "$FP" in 0C:78:98:6F*) echo "Same key as the published app." ;; *) echo "Different key from the old published app (0C:78:98:6F…): uninstall the old app once." ;; esac | tee -a "$GITHUB_STEP_SUMMARY" "$GITHUB_WORKSPACE/log/android-signing.txt"
+            echo "signed=yes" >> "$GITHUB_OUTPUT"
+          else
+            ./gradlew assembleDebug --no-daemon -q > "$GITHUB_WORKSPACE/log/android-gradle.txt" 2>&1 || { tail -80 "$GITHUB_WORKSPACE/log/android-gradle.txt"; exit 1; }
+            echo "Android: SIGNING SKIPPED (ANDROID_* secrets not set here): trial APK only, not published." | tee -a "$GITHUB_STEP_SUMMARY" "$GITHUB_WORKSPACE/log/android-signing.txt"
+            echo "signed=no" >> "$GITHUB_OUTPUT"
+          fi
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/out/itqan-academy-trial.apk"
+          ls -l "$GITHUB_WORKSPACE/out" | tee -a "$GITHUB_WORKSPACE/log/android-signing.txt"
+      - name: Free disk space for the emulator
+        run: sudo rm -rf /usr/share/dotnet /usr/local/.ghcup /opt/ghc /usr/share/swift /opt/hostedtoolcache/CodeQL
+      # نسخة التجربة: نفس الكود والمحتوى، وفحص الصفحة من الداخل يحتاج تصحيح WebView المغلق في الموقّعة
+      - id: emulator
+        name: Emulator (first open offline, online, back button, offline)
+        timeout-minutes: 30
+        run: bash apps/android-native/test/emulator.sh out/itqan-academy-trial.apk shots 2>&1 | tee android-emulator.log
+      - id: up
+        name: Upload the signed APK to the release
+        if: ${{ steps.build.outputs.signed == 'yes' && steps.emulator.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber out/itqan-academy.apk
+          echo "uploaded=$TAG" >> "$GITHUB_OUTPUT"
+      - id: pack
+        name: Pack the log for the report
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p log; ls -l out > log/files.txt 2>&1 || true
+          [ -f android-emulator.log ] && { grep -E "^(==|FAILED|WARNING|emulator ready)" android-emulator.log > log/android-checks.txt; tail -150 android-emulator.log > log/android-emulator.txt; } || true
+          for f in log/android-prepare.txt log/android-gradle.txt; do [ -f "$f" ] && { tail -120 "$f" > "$f.tail"; mv "$f.tail" "$f"; }; done
+          echo "log=$(tar -czf - log | base64 -w0 | head -c 700000)" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: [check, release]
+    runs-on: windows-latest
+    timeout-minutes: 50
+    permissions:
+      contents: write
+    outputs:
+      uploaded: ${{ steps.up.outputs.uploaded }}
+      log: ${{ steps.pack.outputs.log }}
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SITE_REPO }}
+          ref: ${{ needs.check.outputs.sha }}
+          token: ${{ secrets.SITE_REPO_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build (site code + offline content)
+        working-directory: apps/desktop
+        run: |
+          mkdir -p log
+          { npm install && npm run dist; } > log/desktop-build.txt 2>&1 || { tail -80 log/desktop-build.txt; exit 1; }
+          ls -l dist | tee -a log/desktop-build.txt
+          test -s dist/itqan-academy-win.exe
+      - name: Run the app (online, offline)
+        working-directory: apps/desktop
+        run: |
+          r=0; npx electron test/smoke.cjs online shots > log/smoke.txt 2>&1 || r=1
+          npx electron test/smoke.cjs offline shots >> log/smoke.txt 2>&1 || r=1
+          cat log/smoke.txt | tail -80; exit $r
+      - name: Install and start the installed app
+        working-directory: apps/desktop
+        shell: pwsh
+        run: |
+          $exe = Get-Item dist/itqan-academy-win.exe
+          "installer: {0:N1} MB" -f ($exe.Length / 1MB) | Tee-Object -Append log/install.txt
+          Start-Process $exe.FullName -ArgumentList '/S' -Wait
+          $app = Get-ChildItem "$env:LOCALAPPDATA/Programs" -Recurse -Filter "Itqan Academy.exe" | Select-Object -First 1
+          if (-not $app) { throw "not installed" }
+          Start-Process $app.FullName; Start-Sleep 25
+          $p = Get-Process "Itqan Academy" -ErrorAction SilentlyContinue | Where-Object MainWindowTitle
+          if (-not $p) { "installed app is not running" | Tee-Object -Append log/install.txt; throw "installed app is not running" }
+          "running, window title: " + $p.MainWindowTitle | Tee-Object -Append log/install.txt
+      - id: up
+        name: Upload to the release
+        working-directory: apps/desktop
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/itqan-academy-win.exe
+          echo "uploaded=$TAG" >> "$GITHUB_OUTPUT"
+      - id: pack
+        if: ${{ !cancelled() }}
+        working-directory: apps/desktop
+        run: |
+          mkdir -p log; ls -l dist > log/files.txt 2>&1 || true; for f in log/*.txt; do [ -f "$f" ] && { tail -120 "$f" > "$f.t"; mv "$f.t" "$f"; }; done
+          echo "log=$(tar -czf - log | base64 -w0 | head -c 300000)" >> "$GITHUB_OUTPUT"
+
+  mac:
+    needs: [check, release]
+    runs-on: macos-latest
+    timeout-minutes: 50
+    permissions:
+      contents: write
+    outputs:
+      uploaded: ${{ steps.up.outputs.uploaded }}
+      log: ${{ steps.pack.outputs.log }}
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SITE_REPO }}
+          ref: ${{ needs.check.outputs.sha }}
+          token: ${{ secrets.SITE_REPO_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build (site code + offline content)
+        working-directory: apps/desktop
+        run: |
+          mkdir -p log
+          { npm install && npm run dist; } > log/desktop-build.txt 2>&1 || { tail -80 log/desktop-build.txt; exit 1; }
+          ls -l dist | tee -a log/desktop-build.txt
+          test -s dist/itqan-academy-mac.dmg
+      - name: Signature (ad-hoc) and architectures
+        working-directory: apps/desktop
+        run: |
+          APP=$(ls -d dist/mac-universal/*.app | head -1)
+          { codesign -dv "$APP" 2>&1; lipo -archs "$APP/Contents/MacOS/Itqan Academy"; } | tee log/sign.txt
+          grep -q "Signature=adhoc" log/sign.txt
+      - name: Run the app (online, offline)
+        working-directory: apps/desktop
+        run: |
+          r=0; npx electron test/smoke.cjs online shots > log/smoke.txt 2>&1 || r=1
+          npx electron test/smoke.cjs offline shots >> log/smoke.txt 2>&1 || r=1
+          tail -80 log/smoke.txt; exit $r
+      - name: Start the packaged app
+        working-directory: apps/desktop
+        run: |
+          open "$(ls -d dist/mac-universal/*.app | head -1)"; sleep 25
+          pgrep -fl "Itqan Academy.app/Contents/MacOS" | tee log/start.txt
+          test -s log/start.txt
+      - id: up
+        name: Upload to the release
+        working-directory: apps/desktop
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/itqan-academy-mac.dmg
+          echo "uploaded=$TAG" >> "$GITHUB_OUTPUT"
+      - id: pack
+        if: ${{ !cancelled() }}
+        working-directory: apps/desktop
+        run: |
+          mkdir -p log; ls -l dist > log/files.txt 2>&1 || true; for f in log/*.txt; do [ -f "$f" ] && { tail -120 "$f" > "$f.t"; mv "$f.t" "$f"; }; done
+          echo "log=$(tar -czf - log | base64 | tr -d '\n' | head -c 300000)" >> "$GITHUB_OUTPUT"
+
+  # النتيجة تُقرأ بلا تسجيل دخول من فرع منفصل هنا (السجلات فقط، بلا كود ولا مفاتيح).
+  report:
+    needs: [check, release, android, windows, mac]
+    if: ${{ !cancelled() && needs.check.outputs.build == 'yes' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - env:
+          TOKEN: ${{ github.token }}
+          LA: ${{ needs.android.outputs.log }}
+          LW: ${{ needs.windows.outputs.log }}
+          LM: ${{ needs.mac.outputs.log }}
+          RESULT: "commit=${{ needs.check.outputs.sha }} run=${{ github.run_id }} test=${{ needs.release.result }} release=${{ needs.release.outputs.tag }} android=${{ needs.android.result }} signed=${{ needs.android.outputs.signed }} emulator=${{ needs.android.outputs.emulator }} android-up=${{ needs.android.outputs.uploaded }} windows=${{ needs.windows.result }} windows-up=${{ needs.windows.outputs.uploaded }} mac=${{ needs.mac.result }} mac-up=${{ needs.mac.outputs.uploaded }}"
+        run: |
+          mkdir -p out && cd out && echo "$RESULT" > result.txt
+          for x in android:LA windows:LW mac:LM; do n=${x%%:*}; v=${x#*:}; mkdir -p "$n"; printf '%s' "${!v}" | base64 -d 2>/dev/null | tar -xz -C "$n" 2>/dev/null || echo "no log" > "$n/none.txt"; done
+          git init -q && git checkout -q -b ci-results/apps-auto
+          git add -A && git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -q -m "$RESULT"
+          git push -q -f "https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY" ci-results/apps-auto
