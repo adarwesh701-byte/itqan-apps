@@ -151,7 +151,7 @@ jobs:
           if [ -n "$KS_B64" ] && [ -n "$KS_PASS" ] && [ -n "$KEY_ALIAS" ]; then
             # المفتاح في مجلد مؤقت خارج المشروع، ويُمسح في آخر الخطوة مهما حصل
             trap 'rm -f "$RUNNER_TEMP/itqan.jks" keystore.properties' EXIT
-            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/itqan.jks"
+            echo "$KS_B64" | tr -d " \r\n" | base64 -d > "$RUNNER_TEMP/itqan.jks" 2>/dev/null || { echo "::error::ANDROID_KEYSTORE_BASE64 is not the key (paste it again from tools/make-android-key.ps1)"; exit 1; }
             printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' "$RUNNER_TEMP/itqan.jks" "$KS_PASS" "$KEY_ALIAS" "${KEY_PASS:-$KS_PASS}" > keystore.properties
             ./gradlew assembleRelease assembleDebug --no-daemon -q > "$GITHUB_WORKSPACE/log/android-gradle.txt" 2>&1 || { tail -80 "$GITHUB_WORKSPACE/log/android-gradle.txt"; exit 1; }
             cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/out/itqan-academy.apk"
